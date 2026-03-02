@@ -1,0 +1,2438 @@
+{
+ "cells": [
+  {
+   "cell_type": "code",
+   "execution_count": 1,
+   "id": "1597600a",
+   "metadata": {},
+   "outputs": [
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "/Users/seongmink/Desktop/LG_Aimers/LG_hackathon/.venv/lib/python3.11/site-packages/tqdm/auto.py:21: TqdmWarning: IProgress not found. Please update jupyter and ipywidgets. See https://ipywidgets.readthedocs.io/en/stable/user_install.html\n",
+      "  from .autonotebook import tqdm as notebook_tqdm\n"
+     ]
+    }
+   ],
+   "source": [
+    "import os\n",
+    "import torch\n",
+    "import shutil\n",
+    "from pathlib import Path\n",
+    "\n",
+    "from datasets import load_dataset \n",
+    "from transformers import AutoModelForCausalLM, AutoTokenizer\n",
+    "\n",
+    "from llmcompressor import oneshot\n",
+    "from llmcompressor.modifiers.quantization import GPTQModifier"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "6b01058d",
+   "metadata": {},
+   "source": [
+    "# Setting"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": 2,
+   "id": "61485104",
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "MODEL_ID = \"./base_model\"     \n",
+    "OUT_DIR  = \"./model\"          \n",
+    "\n",
+    "DATASET_ID = \"LGAI-EXAONE/MANTA-1M\"\n",
+    "DATASET_SPLIT = \"train\"\n",
+    "\n",
+    "NUM_CALIBRATION_SAMPLES = 256\n",
+    "MAX_SEQUENCE_LENGTH = 512\n",
+    "\n",
+    "# Quantization\n",
+    "SCHEME = \"FP8\"\n",
+    "TARGETS = [\"Linear\"]\n",
+    "IGNORE  = [\"embed_tokens\", \"lm_head\"]"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "963fcbd5",
+   "metadata": {},
+   "source": [
+    "# Model Loads"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": 3,
+   "id": "86ba78ad",
+   "metadata": {},
+   "outputs": [
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "`torch_dtype` is deprecated! Use `dtype` instead!\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "[INFO] 모델 로드 중...\n",
+      "[INFO] 모델/토크나이저 로드 완료\n"
+     ]
+    }
+   ],
+   "source": [
+    "print(\"[INFO] 모델 로드 중...\")\n",
+    "\n",
+    "tokenizer = AutoTokenizer.from_pretrained(\n",
+    "    MODEL_ID,\n",
+    "    trust_remote_code=True,\n",
+    ")\n",
+    "\n",
+    "model = AutoModelForCausalLM.from_pretrained(\n",
+    "    MODEL_ID,\n",
+    "    torch_dtype=torch.bfloat16,\n",
+    ")\n",
+    "\n",
+    "print(\"[INFO] 모델/토크나이저 로드 완료\")"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "9c6ca141",
+   "metadata": {},
+   "source": [
+    "# Dataset Loads & Preprocess"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": 4,
+   "id": "e1a675a1",
+   "metadata": {},
+   "outputs": [
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "[INFO] 캘리브레이션 데이터 로드 중...\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "Generating train split: 100%|██████████| 1000000/1000000 [00:02<00:00, 363400.07 examples/s]\n",
+      "Map: 100%|██████████| 256/256 [00:00<00:00, 5835.97 examples/s]"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "[INFO] 데이터 전처리 완료\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "\n"
+     ]
+    }
+   ],
+   "source": [
+    "print(\"[INFO] 캘리브레이션 데이터 로드 중...\")\n",
+    "\n",
+    "ds = load_dataset(\n",
+    "    DATASET_ID,\n",
+    "    split=f\"{DATASET_SPLIT}[:{NUM_CALIBRATION_SAMPLES}]\",\n",
+    ")\n",
+    "\n",
+    "def preprocess(example):\n",
+    "    return {\n",
+    "        \"text\": tokenizer.apply_chat_template(\n",
+    "            example[\"conversations\"],\n",
+    "            add_generation_prompt=True,\n",
+    "            tokenize=False)\n",
+    "    }\n",
+    "\n",
+    "ds = ds.map(preprocess)\n",
+    "\n",
+    "print(\"[INFO] 데이터 전처리 완료\")"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "c7b30fd6",
+   "metadata": {},
+   "source": [
+    "# GPTQ Quantization"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": 5,
+   "id": "b03fee7f",
+   "metadata": {
+    "scrolled": true
+   },
+   "outputs": [
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "[INFO] GPTQ 시작 (scheme=FP8, samples=256, max_len=512)...\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "Tokenizing: 100%|██████████| 256/256 [00:00<00:00, 756.38 examples/s] "
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T16:42:15.033946+0900 | reset | INFO - Compression lifecycle reset\n",
+      "2026-02-10T16:42:15.035125+0900 | from_modifiers | INFO - Creating recipe from modifiers\n",
+      "2026-02-10T16:42:15.068161+0900 | initialize | INFO - Compression lifecycle initialized for 1 modifiers\n",
+      "2026-02-10T16:42:15.068553+0900 | IndependentPipeline | INFO - Inferred `SequentialPipeline` for `GPTQModifier`\n",
+      "2026-02-10T16:42:15.074160+0900 | dispatch_for_sequential | WARNING - CUDA/XPU is not available! Compressing model on CPU instead\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "\n",
+      "W0210 16:42:15.110000 36054 torch/fx/_symbolic_trace.py:52] is_fx_tracing will return true for both fx.symbolic_trace and torch.export. Please use is_fx_tracing_symbolic_tracing() for specifically fx.symbolic_trace or torch.compiler.is_compiling() for specifically torch.export/compile.\n",
+      "Preparing cache: 100%|██████████| 256/256 [00:00<00:00, 3823.70it/s]\n",
+      "(1/31): Calibrating: 100%|██████████| 256/256 [02:28<00:00,  1.73it/s]"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T16:44:44.758940+0900 | compress_modules | INFO - Quantizing model.layers.0.self_attn.q_proj using 256 samples\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T16:44:45.201948+0900 | compress | METRIC - time 0.44s\n",
+      "2026-02-10T16:44:45.202499+0900 | compress | METRIC - error 0.06\n",
+      "2026-02-10T16:44:45.204361+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T16:44:45.204659+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T16:44:45.206783+0900 | compress_modules | INFO - Quantizing model.layers.0.self_attn.k_proj using 256 samples\n",
+      "2026-02-10T16:44:45.397506+0900 | compress | METRIC - time 0.19s\n",
+      "2026-02-10T16:44:45.397858+0900 | compress | METRIC - error 0.02\n",
+      "2026-02-10T16:44:45.398402+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T16:44:45.398614+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T16:44:45.399148+0900 | compress_modules | INFO - Quantizing model.layers.0.self_attn.v_proj using 256 samples\n",
+      "2026-02-10T16:44:45.582918+0900 | compress | METRIC - time 0.18s\n",
+      "2026-02-10T16:44:45.583266+0900 | compress | METRIC - error 0.01\n",
+      "2026-02-10T16:44:45.583801+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T16:44:45.584003+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T16:44:45.584730+0900 | compress_modules | INFO - Quantizing model.layers.0.self_attn.o_proj using 256 samples\n",
+      "2026-02-10T16:44:45.904262+0900 | compress | METRIC - time 0.32s\n",
+      "2026-02-10T16:44:45.905319+0900 | compress | METRIC - error 0.00\n",
+      "2026-02-10T16:44:45.905884+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T16:44:45.906111+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T16:44:45.907753+0900 | compress_modules | INFO - Quantizing model.layers.0.mlp.gate_proj using 256 samples\n",
+      "2026-02-10T16:44:46.327182+0900 | compress | METRIC - time 0.42s\n",
+      "2026-02-10T16:44:46.327649+0900 | compress | METRIC - error 0.27\n",
+      "2026-02-10T16:44:46.328264+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T16:44:46.328473+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T16:44:46.331463+0900 | compress_modules | INFO - Quantizing model.layers.0.mlp.up_proj using 256 samples\n",
+      "2026-02-10T16:44:46.758369+0900 | compress | METRIC - time 0.43s\n",
+      "2026-02-10T16:44:46.758738+0900 | compress | METRIC - error 0.20\n",
+      "2026-02-10T16:44:46.759264+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T16:44:46.759436+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T16:44:46.762413+0900 | compress_modules | INFO - Quantizing model.layers.0.mlp.down_proj using 256 samples\n",
+      "2026-02-10T16:44:47.730071+0900 | compress | METRIC - time 0.97s\n",
+      "2026-02-10T16:44:47.730433+0900 | compress | METRIC - error 0.00\n",
+      "2026-02-10T16:44:47.730963+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T16:44:47.731127+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "(1/31): Propagating: 100%|██████████| 256/256 [02:06<00:00,  2.02it/s]\n",
+      "(2/31): Calibrating: 100%|██████████| 256/256 [02:31<00:00,  1.69it/s]"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T16:49:26.242354+0900 | compress_modules | INFO - Quantizing model.layers.1.self_attn.q_proj using 256 samples\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T16:49:26.590476+0900 | compress | METRIC - time 0.35s\n",
+      "2026-02-10T16:49:26.590922+0900 | compress | METRIC - error 0.32\n",
+      "2026-02-10T16:49:26.591588+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T16:49:26.591835+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T16:49:26.594152+0900 | compress_modules | INFO - Quantizing model.layers.1.self_attn.k_proj using 256 samples\n",
+      "2026-02-10T16:49:26.789004+0900 | compress | METRIC - time 0.19s\n",
+      "2026-02-10T16:49:26.789395+0900 | compress | METRIC - error 0.09\n",
+      "2026-02-10T16:49:26.789956+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T16:49:26.790136+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T16:49:26.790983+0900 | compress_modules | INFO - Quantizing model.layers.1.self_attn.v_proj using 256 samples\n",
+      "2026-02-10T16:49:26.978209+0900 | compress | METRIC - time 0.19s\n",
+      "2026-02-10T16:49:26.978546+0900 | compress | METRIC - error 0.08\n",
+      "2026-02-10T16:49:26.979081+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T16:49:26.979280+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T16:49:26.979854+0900 | compress_modules | INFO - Quantizing model.layers.1.self_attn.o_proj using 256 samples\n",
+      "2026-02-10T16:49:27.400885+0900 | compress | METRIC - time 0.42s\n",
+      "2026-02-10T16:49:27.401245+0900 | compress | METRIC - error 0.01\n",
+      "2026-02-10T16:49:27.401795+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T16:49:27.401995+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T16:49:27.403667+0900 | compress_modules | INFO - Quantizing model.layers.1.mlp.gate_proj using 256 samples\n",
+      "2026-02-10T16:49:27.781895+0900 | compress | METRIC - time 0.38s\n",
+      "2026-02-10T16:49:27.782296+0900 | compress | METRIC - error 0.99\n",
+      "2026-02-10T16:49:27.782819+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T16:49:27.783003+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T16:49:27.785945+0900 | compress_modules | INFO - Quantizing model.layers.1.mlp.up_proj using 256 samples\n",
+      "2026-02-10T16:49:28.172895+0900 | compress | METRIC - time 0.39s\n",
+      "2026-02-10T16:49:28.173281+0900 | compress | METRIC - error 0.85\n",
+      "2026-02-10T16:49:28.173908+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T16:49:28.174217+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T16:49:28.177571+0900 | compress_modules | INFO - Quantizing model.layers.1.mlp.down_proj using 256 samples\n",
+      "2026-02-10T16:49:29.658972+0900 | compress | METRIC - time 1.48s\n",
+      "2026-02-10T16:49:29.659381+0900 | compress | METRIC - error 0.00\n",
+      "2026-02-10T16:49:29.659956+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T16:49:29.660236+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "(2/31): Propagating: 100%|██████████| 256/256 [02:08<00:00,  1.99it/s]\n",
+      "(3/31): Calibrating: 100%|██████████| 256/256 [02:38<00:00,  1.61it/s]"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T16:54:17.151474+0900 | compress_modules | INFO - Quantizing model.layers.2.self_attn.q_proj using 256 samples\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T16:54:17.450099+0900 | compress | METRIC - time 0.30s\n",
+      "2026-02-10T16:54:17.450523+0900 | compress | METRIC - error 0.88\n",
+      "2026-02-10T16:54:17.451112+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T16:54:17.451286+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T16:54:17.453194+0900 | compress_modules | INFO - Quantizing model.layers.2.self_attn.k_proj using 256 samples\n",
+      "2026-02-10T16:54:17.641733+0900 | compress | METRIC - time 0.19s\n",
+      "2026-02-10T16:54:17.642077+0900 | compress | METRIC - error 0.28\n",
+      "2026-02-10T16:54:17.642610+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T16:54:17.642825+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T16:54:17.643400+0900 | compress_modules | INFO - Quantizing model.layers.2.self_attn.v_proj using 256 samples\n",
+      "2026-02-10T16:54:17.821332+0900 | compress | METRIC - time 0.18s\n",
+      "2026-02-10T16:54:17.821671+0900 | compress | METRIC - error 0.25\n",
+      "2026-02-10T16:54:17.822191+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T16:54:17.822355+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T16:54:17.823013+0900 | compress_modules | INFO - Quantizing model.layers.2.self_attn.o_proj using 256 samples\n",
+      "2026-02-10T16:54:18.088881+0900 | compress | METRIC - time 0.27s\n",
+      "2026-02-10T16:54:18.089226+0900 | compress | METRIC - error 0.04\n",
+      "2026-02-10T16:54:18.089753+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T16:54:18.089928+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T16:54:18.091492+0900 | compress_modules | INFO - Quantizing model.layers.2.mlp.gate_proj using 256 samples\n",
+      "2026-02-10T16:54:18.472988+0900 | compress | METRIC - time 0.38s\n",
+      "2026-02-10T16:54:18.473345+0900 | compress | METRIC - error 2.45\n",
+      "2026-02-10T16:54:18.473867+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T16:54:18.474031+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T16:54:18.476918+0900 | compress_modules | INFO - Quantizing model.layers.2.mlp.up_proj using 256 samples\n",
+      "2026-02-10T16:54:18.853161+0900 | compress | METRIC - time 0.38s\n",
+      "2026-02-10T16:54:18.853539+0900 | compress | METRIC - error 2.10\n",
+      "2026-02-10T16:54:18.854065+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T16:54:18.854247+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T16:54:18.857034+0900 | compress_modules | INFO - Quantizing model.layers.2.mlp.down_proj using 256 samples\n",
+      "2026-02-10T16:54:19.754350+0900 | compress | METRIC - time 0.90s\n",
+      "2026-02-10T16:54:19.754706+0900 | compress | METRIC - error 0.00\n",
+      "2026-02-10T16:54:19.755232+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T16:54:19.755456+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "(3/31): Propagating: 100%|██████████| 256/256 [02:08<00:00,  2.00it/s]\n",
+      "(4/31): Calibrating: 100%|██████████| 256/256 [02:38<00:00,  1.62it/s]"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T16:59:06.510907+0900 | compress_modules | INFO - Quantizing model.layers.3.self_attn.q_proj using 256 samples\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T16:59:06.813656+0900 | compress | METRIC - time 0.30s\n",
+      "2026-02-10T16:59:06.814079+0900 | compress | METRIC - error 1.73\n",
+      "2026-02-10T16:59:06.814703+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T16:59:06.814947+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T16:59:06.817122+0900 | compress_modules | INFO - Quantizing model.layers.3.self_attn.k_proj using 256 samples\n",
+      "2026-02-10T16:59:07.003072+0900 | compress | METRIC - time 0.19s\n",
+      "2026-02-10T16:59:07.003446+0900 | compress | METRIC - error 0.55\n",
+      "2026-02-10T16:59:07.003968+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T16:59:07.004160+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T16:59:07.004761+0900 | compress_modules | INFO - Quantizing model.layers.3.self_attn.v_proj using 256 samples\n",
+      "2026-02-10T16:59:07.183124+0900 | compress | METRIC - time 0.18s\n",
+      "2026-02-10T16:59:07.183471+0900 | compress | METRIC - error 0.40\n",
+      "2026-02-10T16:59:07.183999+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T16:59:07.184252+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T16:59:07.184860+0900 | compress_modules | INFO - Quantizing model.layers.3.self_attn.o_proj using 256 samples\n",
+      "2026-02-10T16:59:07.451749+0900 | compress | METRIC - time 0.27s\n",
+      "2026-02-10T16:59:07.452091+0900 | compress | METRIC - error 0.03\n",
+      "2026-02-10T16:59:07.452613+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T16:59:07.452790+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T16:59:07.454450+0900 | compress_modules | INFO - Quantizing model.layers.3.mlp.gate_proj using 256 samples\n",
+      "2026-02-10T16:59:07.829730+0900 | compress | METRIC - time 0.38s\n",
+      "2026-02-10T16:59:07.830081+0900 | compress | METRIC - error 4.73\n",
+      "2026-02-10T16:59:07.830622+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T16:59:07.830802+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T16:59:07.833905+0900 | compress_modules | INFO - Quantizing model.layers.3.mlp.up_proj using 256 samples\n",
+      "2026-02-10T16:59:08.206347+0900 | compress | METRIC - time 0.37s\n",
+      "2026-02-10T16:59:08.206744+0900 | compress | METRIC - error 3.91\n",
+      "2026-02-10T16:59:08.207298+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T16:59:08.207539+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T16:59:08.210658+0900 | compress_modules | INFO - Quantizing model.layers.3.mlp.down_proj using 256 samples\n",
+      "2026-02-10T16:59:09.084743+0900 | compress | METRIC - time 0.87s\n",
+      "2026-02-10T16:59:09.085104+0900 | compress | METRIC - error 0.01\n",
+      "2026-02-10T16:59:09.085639+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T16:59:09.085926+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "(4/31): Propagating: 100%|██████████| 256/256 [02:29<00:00,  1.71it/s]\n",
+      "(5/31): Calibrating: 100%|██████████| 256/256 [02:52<00:00,  1.48it/s]"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T17:04:31.352639+0900 | compress_modules | INFO - Quantizing model.layers.4.self_attn.q_proj using 256 samples\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T17:04:31.673935+0900 | compress | METRIC - time 0.32s\n",
+      "2026-02-10T17:04:31.674388+0900 | compress | METRIC - error 3.26\n",
+      "2026-02-10T17:04:31.676221+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:04:31.676440+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T17:04:31.678775+0900 | compress_modules | INFO - Quantizing model.layers.4.self_attn.k_proj using 256 samples\n",
+      "2026-02-10T17:04:31.868136+0900 | compress | METRIC - time 0.19s\n",
+      "2026-02-10T17:04:31.868500+0900 | compress | METRIC - error 1.00\n",
+      "2026-02-10T17:04:31.869035+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:04:31.869272+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T17:04:31.870000+0900 | compress_modules | INFO - Quantizing model.layers.4.self_attn.v_proj using 256 samples\n",
+      "2026-02-10T17:04:32.048076+0900 | compress | METRIC - time 0.18s\n",
+      "2026-02-10T17:04:32.048412+0900 | compress | METRIC - error 0.75\n",
+      "2026-02-10T17:04:32.048916+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:04:32.049111+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T17:04:32.049752+0900 | compress_modules | INFO - Quantizing model.layers.4.self_attn.o_proj using 256 samples\n",
+      "2026-02-10T17:04:32.365603+0900 | compress | METRIC - time 0.32s\n",
+      "2026-02-10T17:04:32.365955+0900 | compress | METRIC - error 0.09\n",
+      "2026-02-10T17:04:32.366494+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:04:32.366675+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T17:04:32.368273+0900 | compress_modules | INFO - Quantizing model.layers.4.mlp.gate_proj using 256 samples\n",
+      "2026-02-10T17:04:32.748057+0900 | compress | METRIC - time 0.38s\n",
+      "2026-02-10T17:04:32.748417+0900 | compress | METRIC - error 8.80\n",
+      "2026-02-10T17:04:32.748966+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:04:32.749170+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T17:04:32.752076+0900 | compress_modules | INFO - Quantizing model.layers.4.mlp.up_proj using 256 samples\n",
+      "2026-02-10T17:04:33.138693+0900 | compress | METRIC - time 0.39s\n",
+      "2026-02-10T17:04:33.139074+0900 | compress | METRIC - error 7.25\n",
+      "2026-02-10T17:04:33.139614+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:04:33.139998+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T17:04:33.143206+0900 | compress_modules | INFO - Quantizing model.layers.4.mlp.down_proj using 256 samples\n",
+      "2026-02-10T17:04:34.083389+0900 | compress | METRIC - time 0.94s\n",
+      "2026-02-10T17:04:34.083767+0900 | compress | METRIC - error 0.02\n",
+      "2026-02-10T17:04:34.084340+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:04:34.084576+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "(5/31): Propagating: 100%|██████████| 256/256 [02:16<00:00,  1.88it/s]\n",
+      "(6/31): Calibrating: 100%|██████████| 256/256 [02:43<00:00,  1.56it/s]"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T17:09:34.182025+0900 | compress_modules | INFO - Quantizing model.layers.5.self_attn.q_proj using 256 samples\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T17:09:34.482331+0900 | compress | METRIC - time 0.30s\n",
+      "2026-02-10T17:09:34.482742+0900 | compress | METRIC - error 5.03\n",
+      "2026-02-10T17:09:34.483321+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:09:34.483508+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T17:09:34.485463+0900 | compress_modules | INFO - Quantizing model.layers.5.self_attn.k_proj using 256 samples\n",
+      "2026-02-10T17:09:34.667542+0900 | compress | METRIC - time 0.18s\n",
+      "2026-02-10T17:09:34.667920+0900 | compress | METRIC - error 1.73\n",
+      "2026-02-10T17:09:34.668471+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:09:34.668653+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T17:09:34.669366+0900 | compress_modules | INFO - Quantizing model.layers.5.self_attn.v_proj using 256 samples\n",
+      "2026-02-10T17:09:34.846251+0900 | compress | METRIC - time 0.18s\n",
+      "2026-02-10T17:09:34.846580+0900 | compress | METRIC - error 1.22\n",
+      "2026-02-10T17:09:34.847077+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:09:34.847244+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T17:09:34.847994+0900 | compress_modules | INFO - Quantizing model.layers.5.self_attn.o_proj using 256 samples\n",
+      "2026-02-10T17:09:35.121221+0900 | compress | METRIC - time 0.27s\n",
+      "2026-02-10T17:09:35.121578+0900 | compress | METRIC - error 0.16\n",
+      "2026-02-10T17:09:35.122107+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:09:35.122398+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T17:09:35.123995+0900 | compress_modules | INFO - Quantizing model.layers.5.mlp.gate_proj using 256 samples\n",
+      "2026-02-10T17:09:35.501812+0900 | compress | METRIC - time 0.38s\n",
+      "2026-02-10T17:09:35.502206+0900 | compress | METRIC - error 18.09\n",
+      "2026-02-10T17:09:35.502731+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:09:35.502899+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T17:09:35.505773+0900 | compress_modules | INFO - Quantizing model.layers.5.mlp.up_proj using 256 samples\n",
+      "2026-02-10T17:09:35.879576+0900 | compress | METRIC - time 0.37s\n",
+      "2026-02-10T17:09:35.879921+0900 | compress | METRIC - error 11.54\n",
+      "2026-02-10T17:09:35.880442+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:09:35.880646+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T17:09:35.883722+0900 | compress_modules | INFO - Quantizing model.layers.5.mlp.down_proj using 256 samples\n",
+      "2026-02-10T17:09:36.778772+0900 | compress | METRIC - time 0.89s\n",
+      "2026-02-10T17:09:36.779132+0900 | compress | METRIC - error 0.06\n",
+      "2026-02-10T17:09:36.779664+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:09:36.779845+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "(6/31): Propagating: 100%|██████████| 256/256 [02:07<00:00,  2.00it/s]\n",
+      "(7/31): Calibrating: 100%|██████████| 256/256 [02:40<00:00,  1.60it/s]"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T17:14:25.105063+0900 | compress_modules | INFO - Quantizing model.layers.6.self_attn.q_proj using 256 samples\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T17:14:25.409301+0900 | compress | METRIC - time 0.30s\n",
+      "2026-02-10T17:14:25.409766+0900 | compress | METRIC - error 7.45\n",
+      "2026-02-10T17:14:25.410403+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:14:25.410679+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T17:14:25.412680+0900 | compress_modules | INFO - Quantizing model.layers.6.self_attn.k_proj using 256 samples\n",
+      "2026-02-10T17:14:25.599084+0900 | compress | METRIC - time 0.19s\n",
+      "2026-02-10T17:14:25.599450+0900 | compress | METRIC - error 2.44\n",
+      "2026-02-10T17:14:25.599973+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:14:25.600147+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T17:14:25.600827+0900 | compress_modules | INFO - Quantizing model.layers.6.self_attn.v_proj using 256 samples\n",
+      "2026-02-10T17:14:25.776298+0900 | compress | METRIC - time 0.18s\n",
+      "2026-02-10T17:14:25.776662+0900 | compress | METRIC - error 1.92\n",
+      "2026-02-10T17:14:25.777181+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:14:25.777365+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T17:14:25.778040+0900 | compress_modules | INFO - Quantizing model.layers.6.self_attn.o_proj using 256 samples\n",
+      "2026-02-10T17:14:26.058187+0900 | compress | METRIC - time 0.28s\n",
+      "2026-02-10T17:14:26.058540+0900 | compress | METRIC - error 0.54\n",
+      "2026-02-10T17:14:26.059060+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:14:26.059229+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T17:14:26.060893+0900 | compress_modules | INFO - Quantizing model.layers.6.mlp.gate_proj using 256 samples\n",
+      "2026-02-10T17:14:26.446516+0900 | compress | METRIC - time 0.39s\n",
+      "2026-02-10T17:14:26.446864+0900 | compress | METRIC - error 27.12\n",
+      "2026-02-10T17:14:26.447358+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:14:26.447571+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T17:14:26.450834+0900 | compress_modules | INFO - Quantizing model.layers.6.mlp.up_proj using 256 samples\n",
+      "2026-02-10T17:14:26.833157+0900 | compress | METRIC - time 0.38s\n",
+      "2026-02-10T17:14:26.833528+0900 | compress | METRIC - error 17.13\n",
+      "2026-02-10T17:14:26.834092+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:14:26.834368+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T17:14:26.837613+0900 | compress_modules | INFO - Quantizing model.layers.6.mlp.down_proj using 256 samples\n",
+      "2026-02-10T17:14:27.736661+0900 | compress | METRIC - time 0.90s\n",
+      "2026-02-10T17:14:27.737025+0900 | compress | METRIC - error 0.15\n",
+      "2026-02-10T17:14:27.737565+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:14:27.737774+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "(7/31): Propagating: 100%|██████████| 256/256 [02:17<00:00,  1.86it/s]\n",
+      "(8/31): Calibrating: 100%|██████████| 256/256 [02:56<00:00,  1.45it/s]"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T17:19:42.335376+0900 | compress_modules | INFO - Quantizing model.layers.7.self_attn.q_proj using 256 samples\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T17:19:42.689440+0900 | compress | METRIC - time 0.35s\n",
+      "2026-02-10T17:19:42.689917+0900 | compress | METRIC - error 10.46\n",
+      "2026-02-10T17:19:42.690623+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:19:42.690836+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T17:19:42.693167+0900 | compress_modules | INFO - Quantizing model.layers.7.self_attn.k_proj using 256 samples\n",
+      "2026-02-10T17:19:42.899113+0900 | compress | METRIC - time 0.21s\n",
+      "2026-02-10T17:19:42.899536+0900 | compress | METRIC - error 3.58\n",
+      "2026-02-10T17:19:42.900265+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:19:42.900456+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T17:19:42.901320+0900 | compress_modules | INFO - Quantizing model.layers.7.self_attn.v_proj using 256 samples\n",
+      "2026-02-10T17:19:43.096274+0900 | compress | METRIC - time 0.19s\n",
+      "2026-02-10T17:19:43.096698+0900 | compress | METRIC - error 2.53\n",
+      "2026-02-10T17:19:43.097310+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:19:43.097491+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T17:19:43.098190+0900 | compress_modules | INFO - Quantizing model.layers.7.self_attn.o_proj using 256 samples\n",
+      "2026-02-10T17:19:43.401754+0900 | compress | METRIC - time 0.30s\n",
+      "2026-02-10T17:19:43.402154+0900 | compress | METRIC - error 0.56\n",
+      "2026-02-10T17:19:43.402733+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:19:43.402917+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T17:19:43.405562+0900 | compress_modules | INFO - Quantizing model.layers.7.mlp.gate_proj using 256 samples\n",
+      "2026-02-10T17:19:43.836808+0900 | compress | METRIC - time 0.43s\n",
+      "2026-02-10T17:19:43.837247+0900 | compress | METRIC - error 42.48\n",
+      "2026-02-10T17:19:43.837863+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:19:43.838099+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T17:19:43.842454+0900 | compress_modules | INFO - Quantizing model.layers.7.mlp.up_proj using 256 samples\n",
+      "2026-02-10T17:19:44.264240+0900 | compress | METRIC - time 0.42s\n",
+      "2026-02-10T17:19:44.264660+0900 | compress | METRIC - error 23.63\n",
+      "2026-02-10T17:19:44.265253+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:19:44.265438+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T17:19:44.269736+0900 | compress_modules | INFO - Quantizing model.layers.7.mlp.down_proj using 256 samples\n",
+      "2026-02-10T17:19:45.361016+0900 | compress | METRIC - time 1.09s\n",
+      "2026-02-10T17:19:45.361421+0900 | compress | METRIC - error 0.31\n",
+      "2026-02-10T17:19:45.362148+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:19:45.362418+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "(8/31): Propagating: 100%|██████████| 256/256 [02:27<00:00,  1.74it/s]\n",
+      "(9/31): Calibrating: 100%|██████████| 256/256 [02:41<00:00,  1.59it/s]"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T17:24:53.855256+0900 | compress_modules | INFO - Quantizing model.layers.8.self_attn.q_proj using 256 samples\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T17:24:54.155149+0900 | compress | METRIC - time 0.30s\n",
+      "2026-02-10T17:24:54.155546+0900 | compress | METRIC - error 12.66\n",
+      "2026-02-10T17:24:54.156188+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:24:54.156389+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T17:24:54.158444+0900 | compress_modules | INFO - Quantizing model.layers.8.self_attn.k_proj using 256 samples\n",
+      "2026-02-10T17:24:54.339023+0900 | compress | METRIC - time 0.18s\n",
+      "2026-02-10T17:24:54.339398+0900 | compress | METRIC - error 3.84\n",
+      "2026-02-10T17:24:54.339944+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:24:54.340126+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T17:24:54.340845+0900 | compress_modules | INFO - Quantizing model.layers.8.self_attn.v_proj using 256 samples\n",
+      "2026-02-10T17:24:54.513562+0900 | compress | METRIC - time 0.17s\n",
+      "2026-02-10T17:24:54.513948+0900 | compress | METRIC - error 3.02\n",
+      "2026-02-10T17:24:54.514523+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:24:54.514727+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T17:24:54.515369+0900 | compress_modules | INFO - Quantizing model.layers.8.self_attn.o_proj using 256 samples\n",
+      "2026-02-10T17:24:54.782540+0900 | compress | METRIC - time 0.27s\n",
+      "2026-02-10T17:24:54.782876+0900 | compress | METRIC - error 0.64\n",
+      "2026-02-10T17:24:54.783427+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:24:54.783628+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T17:24:54.785232+0900 | compress_modules | INFO - Quantizing model.layers.8.mlp.gate_proj using 256 samples\n",
+      "2026-02-10T17:24:55.169670+0900 | compress | METRIC - time 0.38s\n",
+      "2026-02-10T17:24:55.170034+0900 | compress | METRIC - error 39.93\n",
+      "2026-02-10T17:24:55.170548+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:24:55.170717+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T17:24:55.173572+0900 | compress_modules | INFO - Quantizing model.layers.8.mlp.up_proj using 256 samples\n",
+      "2026-02-10T17:24:55.543178+0900 | compress | METRIC - time 0.37s\n",
+      "2026-02-10T17:24:55.543518+0900 | compress | METRIC - error 25.96\n",
+      "2026-02-10T17:24:55.544072+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:24:55.544280+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T17:24:55.547363+0900 | compress_modules | INFO - Quantizing model.layers.8.mlp.down_proj using 256 samples\n",
+      "2026-02-10T17:24:56.418126+0900 | compress | METRIC - time 0.87s\n",
+      "2026-02-10T17:24:56.418485+0900 | compress | METRIC - error 0.31\n",
+      "2026-02-10T17:24:56.419021+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:24:56.419188+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "(9/31): Propagating: 100%|██████████| 256/256 [02:12<00:00,  1.93it/s]\n",
+      "(10/31): Calibrating: 100%|██████████| 256/256 [02:43<00:00,  1.57it/s]"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T17:29:52.400700+0900 | compress_modules | INFO - Quantizing model.layers.9.self_attn.q_proj using 256 samples\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T17:29:52.701063+0900 | compress | METRIC - time 0.30s\n",
+      "2026-02-10T17:29:52.701527+0900 | compress | METRIC - error 17.54\n",
+      "2026-02-10T17:29:52.702214+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:29:52.702408+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T17:29:52.704533+0900 | compress_modules | INFO - Quantizing model.layers.9.self_attn.k_proj using 256 samples\n",
+      "2026-02-10T17:29:52.902097+0900 | compress | METRIC - time 0.20s\n",
+      "2026-02-10T17:29:52.902485+0900 | compress | METRIC - error 5.11\n",
+      "2026-02-10T17:29:52.903097+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:29:52.903279+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T17:29:52.904027+0900 | compress_modules | INFO - Quantizing model.layers.9.self_attn.v_proj using 256 samples\n",
+      "2026-02-10T17:29:53.092564+0900 | compress | METRIC - time 0.19s\n",
+      "2026-02-10T17:29:53.092907+0900 | compress | METRIC - error 3.84\n",
+      "2026-02-10T17:29:53.093432+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:29:53.093627+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T17:29:53.094362+0900 | compress_modules | INFO - Quantizing model.layers.9.self_attn.o_proj using 256 samples\n",
+      "2026-02-10T17:29:53.362274+0900 | compress | METRIC - time 0.27s\n",
+      "2026-02-10T17:29:53.362632+0900 | compress | METRIC - error 0.86\n",
+      "2026-02-10T17:29:53.363163+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:29:53.363341+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T17:29:53.365031+0900 | compress_modules | INFO - Quantizing model.layers.9.mlp.gate_proj using 256 samples\n",
+      "2026-02-10T17:29:53.741309+0900 | compress | METRIC - time 0.38s\n",
+      "2026-02-10T17:29:53.741716+0900 | compress | METRIC - error 47.08\n",
+      "2026-02-10T17:29:53.742346+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:29:53.742532+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T17:29:53.745460+0900 | compress_modules | INFO - Quantizing model.layers.9.mlp.up_proj using 256 samples\n",
+      "2026-02-10T17:29:54.117277+0900 | compress | METRIC - time 0.37s\n",
+      "2026-02-10T17:29:54.117617+0900 | compress | METRIC - error 32.82\n",
+      "2026-02-10T17:29:54.118128+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:29:54.118380+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T17:29:54.121564+0900 | compress_modules | INFO - Quantizing model.layers.9.mlp.down_proj using 256 samples\n",
+      "2026-02-10T17:29:55.035330+0900 | compress | METRIC - time 0.91s\n",
+      "2026-02-10T17:29:55.035713+0900 | compress | METRIC - error 0.47\n",
+      "2026-02-10T17:29:55.036264+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:29:55.036454+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "(10/31): Propagating: 100%|██████████| 256/256 [02:08<00:00,  1.98it/s]\n",
+      "(11/31): Calibrating: 100%|██████████| 256/256 [02:41<00:00,  1.59it/s]"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T17:34:45.136681+0900 | compress_modules | INFO - Quantizing model.layers.10.self_attn.q_proj using 256 samples\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T17:34:45.442706+0900 | compress | METRIC - time 0.31s\n",
+      "2026-02-10T17:34:45.443128+0900 | compress | METRIC - error 18.16\n",
+      "2026-02-10T17:34:45.443752+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:34:45.443940+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T17:34:45.446390+0900 | compress_modules | INFO - Quantizing model.layers.10.self_attn.k_proj using 256 samples\n",
+      "2026-02-10T17:34:45.646732+0900 | compress | METRIC - time 0.20s\n",
+      "2026-02-10T17:34:45.647134+0900 | compress | METRIC - error 6.02\n",
+      "2026-02-10T17:34:45.647646+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:34:45.647831+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T17:34:45.648542+0900 | compress_modules | INFO - Quantizing model.layers.10.self_attn.v_proj using 256 samples\n",
+      "2026-02-10T17:34:45.829218+0900 | compress | METRIC - time 0.18s\n",
+      "2026-02-10T17:34:45.829534+0900 | compress | METRIC - error 3.90\n",
+      "2026-02-10T17:34:45.830147+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:34:45.830346+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T17:34:45.831003+0900 | compress_modules | INFO - Quantizing model.layers.10.self_attn.o_proj using 256 samples\n",
+      "2026-02-10T17:34:46.108891+0900 | compress | METRIC - time 0.28s\n",
+      "2026-02-10T17:34:46.109259+0900 | compress | METRIC - error 0.77\n",
+      "2026-02-10T17:34:46.109784+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:34:46.109948+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T17:34:46.111592+0900 | compress_modules | INFO - Quantizing model.layers.10.mlp.gate_proj using 256 samples\n",
+      "2026-02-10T17:34:46.496230+0900 | compress | METRIC - time 0.38s\n",
+      "2026-02-10T17:34:46.496577+0900 | compress | METRIC - error 56.74\n",
+      "2026-02-10T17:34:46.497097+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:34:46.497298+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T17:34:46.500274+0900 | compress_modules | INFO - Quantizing model.layers.10.mlp.up_proj using 256 samples\n",
+      "2026-02-10T17:34:46.879976+0900 | compress | METRIC - time 0.38s\n",
+      "2026-02-10T17:34:46.880333+0900 | compress | METRIC - error 36.43\n",
+      "2026-02-10T17:34:46.880851+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:34:46.881015+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T17:34:46.884134+0900 | compress_modules | INFO - Quantizing model.layers.10.mlp.down_proj using 256 samples\n",
+      "2026-02-10T17:34:47.808946+0900 | compress | METRIC - time 0.92s\n",
+      "2026-02-10T17:34:47.809342+0900 | compress | METRIC - error 0.55\n",
+      "2026-02-10T17:34:47.809961+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:34:47.810133+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "(11/31): Propagating: 100%|██████████| 256/256 [02:06<00:00,  2.02it/s]\n",
+      "(12/31): Calibrating: 100%|██████████| 256/256 [02:38<00:00,  1.62it/s]"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T17:39:32.952740+0900 | compress_modules | INFO - Quantizing model.layers.11.self_attn.q_proj using 256 samples\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T17:39:33.260661+0900 | compress | METRIC - time 0.31s\n",
+      "2026-02-10T17:39:33.261058+0900 | compress | METRIC - error 20.52\n",
+      "2026-02-10T17:39:33.261637+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:39:33.261807+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T17:39:33.263921+0900 | compress_modules | INFO - Quantizing model.layers.11.self_attn.k_proj using 256 samples\n",
+      "2026-02-10T17:39:33.456390+0900 | compress | METRIC - time 0.19s\n",
+      "2026-02-10T17:39:33.456750+0900 | compress | METRIC - error 6.05\n",
+      "2026-02-10T17:39:33.457296+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:39:33.457477+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T17:39:33.458140+0900 | compress_modules | INFO - Quantizing model.layers.11.self_attn.v_proj using 256 samples\n",
+      "2026-02-10T17:39:33.635020+0900 | compress | METRIC - time 0.18s\n",
+      "2026-02-10T17:39:33.635351+0900 | compress | METRIC - error 5.11\n",
+      "2026-02-10T17:39:33.635830+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:39:33.635991+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T17:39:33.636596+0900 | compress_modules | INFO - Quantizing model.layers.11.self_attn.o_proj using 256 samples\n",
+      "2026-02-10T17:39:33.904538+0900 | compress | METRIC - time 0.27s\n",
+      "2026-02-10T17:39:33.904909+0900 | compress | METRIC - error 1.13\n",
+      "2026-02-10T17:39:33.905450+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:39:33.905734+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T17:39:33.907501+0900 | compress_modules | INFO - Quantizing model.layers.11.mlp.gate_proj using 256 samples\n",
+      "2026-02-10T17:39:34.330232+0900 | compress | METRIC - time 0.42s\n",
+      "2026-02-10T17:39:34.330589+0900 | compress | METRIC - error 52.50\n",
+      "2026-02-10T17:39:34.331171+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:39:34.331368+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T17:39:34.334674+0900 | compress_modules | INFO - Quantizing model.layers.11.mlp.up_proj using 256 samples\n",
+      "2026-02-10T17:39:34.704886+0900 | compress | METRIC - time 0.37s\n",
+      "2026-02-10T17:39:34.705274+0900 | compress | METRIC - error 38.90\n",
+      "2026-02-10T17:39:34.705879+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:39:34.706078+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T17:39:34.709190+0900 | compress_modules | INFO - Quantizing model.layers.11.mlp.down_proj using 256 samples\n",
+      "2026-02-10T17:39:35.587367+0900 | compress | METRIC - time 0.88s\n",
+      "2026-02-10T17:39:35.587713+0900 | compress | METRIC - error 0.50\n",
+      "2026-02-10T17:39:35.588236+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:39:35.588416+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "(12/31): Propagating: 100%|██████████| 256/256 [02:09<00:00,  1.98it/s]\n",
+      "(13/31): Calibrating: 100%|██████████| 256/256 [02:40<00:00,  1.60it/s]"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T17:44:25.207922+0900 | compress_modules | INFO - Quantizing model.layers.12.self_attn.q_proj using 256 samples\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T17:44:25.504390+0900 | compress | METRIC - time 0.30s\n",
+      "2026-02-10T17:44:25.504817+0900 | compress | METRIC - error 23.72\n",
+      "2026-02-10T17:44:25.505455+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:44:25.505708+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T17:44:25.507823+0900 | compress_modules | INFO - Quantizing model.layers.12.self_attn.k_proj using 256 samples\n",
+      "2026-02-10T17:44:25.688255+0900 | compress | METRIC - time 0.18s\n",
+      "2026-02-10T17:44:25.688629+0900 | compress | METRIC - error 7.23\n",
+      "2026-02-10T17:44:25.689183+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:44:25.689459+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T17:44:25.690173+0900 | compress_modules | INFO - Quantizing model.layers.12.self_attn.v_proj using 256 samples\n",
+      "2026-02-10T17:44:25.863615+0900 | compress | METRIC - time 0.17s\n",
+      "2026-02-10T17:44:25.863941+0900 | compress | METRIC - error 5.61\n",
+      "2026-02-10T17:44:25.864451+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:44:25.864615+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T17:44:25.865187+0900 | compress_modules | INFO - Quantizing model.layers.12.self_attn.o_proj using 256 samples\n",
+      "2026-02-10T17:44:26.155114+0900 | compress | METRIC - time 0.29s\n",
+      "2026-02-10T17:44:26.155458+0900 | compress | METRIC - error 0.96\n",
+      "2026-02-10T17:44:26.156006+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:44:26.156186+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T17:44:26.157797+0900 | compress_modules | INFO - Quantizing model.layers.12.mlp.gate_proj using 256 samples\n",
+      "2026-02-10T17:44:26.533051+0900 | compress | METRIC - time 0.38s\n",
+      "2026-02-10T17:44:26.533414+0900 | compress | METRIC - error 56.97\n",
+      "2026-02-10T17:44:26.533959+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:44:26.534187+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T17:44:26.537394+0900 | compress_modules | INFO - Quantizing model.layers.12.mlp.up_proj using 256 samples\n",
+      "2026-02-10T17:44:26.908136+0900 | compress | METRIC - time 0.37s\n",
+      "2026-02-10T17:44:26.908495+0900 | compress | METRIC - error 44.80\n",
+      "2026-02-10T17:44:26.909035+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:44:26.909222+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T17:44:26.912072+0900 | compress_modules | INFO - Quantizing model.layers.12.mlp.down_proj using 256 samples\n",
+      "2026-02-10T17:44:27.773284+0900 | compress | METRIC - time 0.86s\n",
+      "2026-02-10T17:44:27.773687+0900 | compress | METRIC - error 0.63\n",
+      "2026-02-10T17:44:27.774269+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:44:27.774583+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "(13/31): Propagating: 100%|██████████| 256/256 [02:07<00:00,  2.01it/s]\n",
+      "(14/31): Calibrating: 100%|██████████| 256/256 [02:40<00:00,  1.59it/s]"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T17:49:15.631851+0900 | compress_modules | INFO - Quantizing model.layers.13.self_attn.q_proj using 256 samples\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T17:49:15.944556+0900 | compress | METRIC - time 0.31s\n",
+      "2026-02-10T17:49:15.944966+0900 | compress | METRIC - error 26.49\n",
+      "2026-02-10T17:49:15.945567+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:49:15.945743+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T17:49:15.947616+0900 | compress_modules | INFO - Quantizing model.layers.13.self_attn.k_proj using 256 samples\n",
+      "2026-02-10T17:49:16.128476+0900 | compress | METRIC - time 0.18s\n",
+      "2026-02-10T17:49:16.128810+0900 | compress | METRIC - error 8.20\n",
+      "2026-02-10T17:49:16.129368+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:49:16.129577+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T17:49:16.130158+0900 | compress_modules | INFO - Quantizing model.layers.13.self_attn.v_proj using 256 samples\n",
+      "2026-02-10T17:49:16.305796+0900 | compress | METRIC - time 0.18s\n",
+      "2026-02-10T17:49:16.306127+0900 | compress | METRIC - error 8.46\n",
+      "2026-02-10T17:49:16.306677+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:49:16.306873+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T17:49:16.307584+0900 | compress_modules | INFO - Quantizing model.layers.13.self_attn.o_proj using 256 samples\n",
+      "2026-02-10T17:49:16.576771+0900 | compress | METRIC - time 0.27s\n",
+      "2026-02-10T17:49:16.577158+0900 | compress | METRIC - error 2.97\n",
+      "2026-02-10T17:49:16.577699+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:49:16.577874+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T17:49:16.579470+0900 | compress_modules | INFO - Quantizing model.layers.13.mlp.gate_proj using 256 samples\n",
+      "2026-02-10T17:49:16.984941+0900 | compress | METRIC - time 0.41s\n",
+      "2026-02-10T17:49:16.985302+0900 | compress | METRIC - error 60.06\n",
+      "2026-02-10T17:49:16.985837+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:49:16.986015+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T17:49:16.989025+0900 | compress_modules | INFO - Quantizing model.layers.13.mlp.up_proj using 256 samples\n",
+      "2026-02-10T17:49:17.361129+0900 | compress | METRIC - time 0.37s\n",
+      "2026-02-10T17:49:17.361499+0900 | compress | METRIC - error 47.96\n",
+      "2026-02-10T17:49:17.362014+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:49:17.362191+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T17:49:17.365011+0900 | compress_modules | INFO - Quantizing model.layers.13.mlp.down_proj using 256 samples\n",
+      "2026-02-10T17:49:18.239502+0900 | compress | METRIC - time 0.87s\n",
+      "2026-02-10T17:49:18.239855+0900 | compress | METRIC - error 0.74\n",
+      "2026-02-10T17:49:18.240386+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:49:18.240618+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "(14/31): Propagating: 100%|██████████| 256/256 [02:06<00:00,  2.02it/s]\n",
+      "(15/31): Calibrating: 100%|██████████| 256/256 [02:37<00:00,  1.63it/s]"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T17:54:02.453949+0900 | compress_modules | INFO - Quantizing model.layers.14.self_attn.q_proj using 256 samples\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T17:54:02.765794+0900 | compress | METRIC - time 0.31s\n",
+      "2026-02-10T17:54:02.766200+0900 | compress | METRIC - error 28.34\n",
+      "2026-02-10T17:54:02.766803+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:54:02.766981+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T17:54:02.769204+0900 | compress_modules | INFO - Quantizing model.layers.14.self_attn.k_proj using 256 samples\n",
+      "2026-02-10T17:54:02.957801+0900 | compress | METRIC - time 0.19s\n",
+      "2026-02-10T17:54:02.958163+0900 | compress | METRIC - error 7.24\n",
+      "2026-02-10T17:54:02.958690+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:54:02.958866+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T17:54:02.959570+0900 | compress_modules | INFO - Quantizing model.layers.14.self_attn.v_proj using 256 samples\n",
+      "2026-02-10T17:54:03.132388+0900 | compress | METRIC - time 0.17s\n",
+      "2026-02-10T17:54:03.132719+0900 | compress | METRIC - error 6.46\n",
+      "2026-02-10T17:54:03.133225+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:54:03.133418+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T17:54:03.134054+0900 | compress_modules | INFO - Quantizing model.layers.14.self_attn.o_proj using 256 samples\n",
+      "2026-02-10T17:54:03.422949+0900 | compress | METRIC - time 0.29s\n",
+      "2026-02-10T17:54:03.423302+0900 | compress | METRIC - error 1.78\n",
+      "2026-02-10T17:54:03.423833+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:54:03.424002+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T17:54:03.425611+0900 | compress_modules | INFO - Quantizing model.layers.14.mlp.gate_proj using 256 samples\n",
+      "2026-02-10T17:54:03.799173+0900 | compress | METRIC - time 0.37s\n",
+      "2026-02-10T17:54:03.799526+0900 | compress | METRIC - error 57.25\n",
+      "2026-02-10T17:54:03.800049+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:54:03.800230+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T17:54:03.803258+0900 | compress_modules | INFO - Quantizing model.layers.14.mlp.up_proj using 256 samples\n",
+      "2026-02-10T17:54:04.177987+0900 | compress | METRIC - time 0.37s\n",
+      "2026-02-10T17:54:04.178329+0900 | compress | METRIC - error 57.16\n",
+      "2026-02-10T17:54:04.178870+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:54:04.179076+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T17:54:04.182040+0900 | compress_modules | INFO - Quantizing model.layers.14.mlp.down_proj using 256 samples\n",
+      "2026-02-10T17:54:05.047673+0900 | compress | METRIC - time 0.87s\n",
+      "2026-02-10T17:54:05.048027+0900 | compress | METRIC - error 0.82\n",
+      "2026-02-10T17:54:05.048565+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:54:05.048802+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "(15/31): Propagating: 100%|██████████| 256/256 [02:10<00:00,  1.96it/s]\n",
+      "(16/31): Calibrating: 100%|██████████| 256/256 [02:36<00:00,  1.63it/s]"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T17:58:52.376436+0900 | compress_modules | INFO - Quantizing model.layers.15.self_attn.q_proj using 256 samples\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T17:58:52.666393+0900 | compress | METRIC - time 0.29s\n",
+      "2026-02-10T17:58:52.666796+0900 | compress | METRIC - error 30.06\n",
+      "2026-02-10T17:58:52.667404+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:58:52.667674+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T17:58:52.669739+0900 | compress_modules | INFO - Quantizing model.layers.15.self_attn.k_proj using 256 samples\n",
+      "2026-02-10T17:58:52.847316+0900 | compress | METRIC - time 0.18s\n",
+      "2026-02-10T17:58:52.847655+0900 | compress | METRIC - error 8.64\n",
+      "2026-02-10T17:58:52.848195+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:58:52.848427+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T17:58:52.849083+0900 | compress_modules | INFO - Quantizing model.layers.15.self_attn.v_proj using 256 samples\n",
+      "2026-02-10T17:58:53.020091+0900 | compress | METRIC - time 0.17s\n",
+      "2026-02-10T17:58:53.020414+0900 | compress | METRIC - error 6.40\n",
+      "2026-02-10T17:58:53.020920+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:58:53.021092+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T17:58:53.021669+0900 | compress_modules | INFO - Quantizing model.layers.15.self_attn.o_proj using 256 samples\n",
+      "2026-02-10T17:58:53.289010+0900 | compress | METRIC - time 0.27s\n",
+      "2026-02-10T17:58:53.289363+0900 | compress | METRIC - error 1.28\n",
+      "2026-02-10T17:58:53.289883+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:58:53.290081+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T17:58:53.291745+0900 | compress_modules | INFO - Quantizing model.layers.15.mlp.gate_proj using 256 samples\n",
+      "2026-02-10T17:58:53.670803+0900 | compress | METRIC - time 0.38s\n",
+      "2026-02-10T17:58:53.671204+0900 | compress | METRIC - error 66.72\n",
+      "2026-02-10T17:58:53.671746+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:58:53.671915+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T17:58:53.674793+0900 | compress_modules | INFO - Quantizing model.layers.15.mlp.up_proj using 256 samples\n",
+      "2026-02-10T17:58:54.049609+0900 | compress | METRIC - time 0.37s\n",
+      "2026-02-10T17:58:54.049957+0900 | compress | METRIC - error 58.05\n",
+      "2026-02-10T17:58:54.050498+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:58:54.050679+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T17:58:54.053559+0900 | compress_modules | INFO - Quantizing model.layers.15.mlp.down_proj using 256 samples\n",
+      "2026-02-10T17:58:54.911498+0900 | compress | METRIC - time 0.86s\n",
+      "2026-02-10T17:58:54.911858+0900 | compress | METRIC - error 0.94\n",
+      "2026-02-10T17:58:54.912379+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T17:58:54.912549+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "(16/31): Propagating: 100%|██████████| 256/256 [02:05<00:00,  2.04it/s]\n",
+      "(17/31): Calibrating: 100%|██████████| 256/256 [02:37<00:00,  1.63it/s]"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T18:03:37.398036+0900 | compress_modules | INFO - Quantizing model.layers.16.self_attn.q_proj using 256 samples\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T18:03:37.692150+0900 | compress | METRIC - time 0.29s\n",
+      "2026-02-10T18:03:37.692544+0900 | compress | METRIC - error 35.47\n",
+      "2026-02-10T18:03:37.693147+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:03:37.693347+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T18:03:37.695192+0900 | compress_modules | INFO - Quantizing model.layers.16.self_attn.k_proj using 256 samples\n",
+      "2026-02-10T18:03:37.873683+0900 | compress | METRIC - time 0.18s\n",
+      "2026-02-10T18:03:37.874055+0900 | compress | METRIC - error 10.59\n",
+      "2026-02-10T18:03:37.874591+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:03:37.874798+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T18:03:37.875408+0900 | compress_modules | INFO - Quantizing model.layers.16.self_attn.v_proj using 256 samples\n",
+      "2026-02-10T18:03:38.049159+0900 | compress | METRIC - time 0.17s\n",
+      "2026-02-10T18:03:38.049488+0900 | compress | METRIC - error 7.54\n",
+      "2026-02-10T18:03:38.049991+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:03:38.050155+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T18:03:38.050781+0900 | compress_modules | INFO - Quantizing model.layers.16.self_attn.o_proj using 256 samples\n",
+      "2026-02-10T18:03:38.320300+0900 | compress | METRIC - time 0.27s\n",
+      "2026-02-10T18:03:38.320640+0900 | compress | METRIC - error 1.09\n",
+      "2026-02-10T18:03:38.321155+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:03:38.321319+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T18:03:38.322999+0900 | compress_modules | INFO - Quantizing model.layers.16.mlp.gate_proj using 256 samples\n",
+      "2026-02-10T18:03:38.698301+0900 | compress | METRIC - time 0.38s\n",
+      "2026-02-10T18:03:38.698653+0900 | compress | METRIC - error 69.63\n",
+      "2026-02-10T18:03:38.699185+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:03:38.699353+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T18:03:38.702259+0900 | compress_modules | INFO - Quantizing model.layers.16.mlp.up_proj using 256 samples\n",
+      "2026-02-10T18:03:39.071578+0900 | compress | METRIC - time 0.37s\n",
+      "2026-02-10T18:03:39.071936+0900 | compress | METRIC - error 63.31\n",
+      "2026-02-10T18:03:39.072461+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:03:39.072624+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T18:03:39.075746+0900 | compress_modules | INFO - Quantizing model.layers.16.mlp.down_proj using 256 samples\n",
+      "2026-02-10T18:03:40.085465+0900 | compress | METRIC - time 1.01s\n",
+      "2026-02-10T18:03:40.085824+0900 | compress | METRIC - error 1.09\n",
+      "2026-02-10T18:03:40.086377+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:03:40.086657+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "(17/31): Propagating: 100%|██████████| 256/256 [02:05<00:00,  2.04it/s]\n",
+      "(18/31): Calibrating: 100%|██████████| 256/256 [02:37<00:00,  1.62it/s]"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T18:08:23.090086+0900 | compress_modules | INFO - Quantizing model.layers.17.self_attn.q_proj using 256 samples\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T18:08:23.388034+0900 | compress | METRIC - time 0.30s\n",
+      "2026-02-10T18:08:23.388438+0900 | compress | METRIC - error 35.65\n",
+      "2026-02-10T18:08:23.389214+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:08:23.389405+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T18:08:23.391455+0900 | compress_modules | INFO - Quantizing model.layers.17.self_attn.k_proj using 256 samples\n",
+      "2026-02-10T18:08:23.572854+0900 | compress | METRIC - time 0.18s\n",
+      "2026-02-10T18:08:23.573193+0900 | compress | METRIC - error 11.29\n",
+      "2026-02-10T18:08:23.573702+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:08:23.573871+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T18:08:23.574455+0900 | compress_modules | INFO - Quantizing model.layers.17.self_attn.v_proj using 256 samples\n",
+      "2026-02-10T18:08:23.753382+0900 | compress | METRIC - time 0.18s\n",
+      "2026-02-10T18:08:23.753720+0900 | compress | METRIC - error 8.65\n",
+      "2026-02-10T18:08:23.754231+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:08:23.754438+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T18:08:23.755124+0900 | compress_modules | INFO - Quantizing model.layers.17.self_attn.o_proj using 256 samples\n",
+      "2026-02-10T18:08:24.022937+0900 | compress | METRIC - time 0.27s\n",
+      "2026-02-10T18:08:24.023293+0900 | compress | METRIC - error 1.03\n",
+      "2026-02-10T18:08:24.023827+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:08:24.024118+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T18:08:24.025738+0900 | compress_modules | INFO - Quantizing model.layers.17.mlp.gate_proj using 256 samples\n",
+      "2026-02-10T18:08:24.398573+0900 | compress | METRIC - time 0.37s\n",
+      "2026-02-10T18:08:24.398928+0900 | compress | METRIC - error 70.49\n",
+      "2026-02-10T18:08:24.399450+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:08:24.399616+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T18:08:24.402656+0900 | compress_modules | INFO - Quantizing model.layers.17.mlp.up_proj using 256 samples\n",
+      "2026-02-10T18:08:24.773288+0900 | compress | METRIC - time 0.37s\n",
+      "2026-02-10T18:08:24.773646+0900 | compress | METRIC - error 62.33\n",
+      "2026-02-10T18:08:24.774161+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:08:24.774328+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T18:08:24.777404+0900 | compress_modules | INFO - Quantizing model.layers.17.mlp.down_proj using 256 samples\n",
+      "2026-02-10T18:08:25.635310+0900 | compress | METRIC - time 0.86s\n",
+      "2026-02-10T18:08:25.635674+0900 | compress | METRIC - error 1.26\n",
+      "2026-02-10T18:08:25.636256+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:08:25.636448+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "(18/31): Propagating: 100%|██████████| 256/256 [02:09<00:00,  1.98it/s]\n",
+      "(19/31): Calibrating: 100%|██████████| 256/256 [02:39<00:00,  1.60it/s]"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T18:13:14.920854+0900 | compress_modules | INFO - Quantizing model.layers.18.self_attn.q_proj using 256 samples\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T18:13:15.224398+0900 | compress | METRIC - time 0.30s\n",
+      "2026-02-10T18:13:15.224807+0900 | compress | METRIC - error 37.69\n",
+      "2026-02-10T18:13:15.225630+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:13:15.225916+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T18:13:15.227894+0900 | compress_modules | INFO - Quantizing model.layers.18.self_attn.k_proj using 256 samples\n",
+      "2026-02-10T18:13:15.404313+0900 | compress | METRIC - time 0.18s\n",
+      "2026-02-10T18:13:15.404652+0900 | compress | METRIC - error 15.19\n",
+      "2026-02-10T18:13:15.405184+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:13:15.405350+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T18:13:15.406021+0900 | compress_modules | INFO - Quantizing model.layers.18.self_attn.v_proj using 256 samples\n",
+      "2026-02-10T18:13:15.630730+0900 | compress | METRIC - time 0.22s\n",
+      "2026-02-10T18:13:15.631072+0900 | compress | METRIC - error 9.68\n",
+      "2026-02-10T18:13:15.631610+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:13:15.631779+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T18:13:15.632453+0900 | compress_modules | INFO - Quantizing model.layers.18.self_attn.o_proj using 256 samples\n",
+      "2026-02-10T18:13:15.900784+0900 | compress | METRIC - time 0.27s\n",
+      "2026-02-10T18:13:15.901136+0900 | compress | METRIC - error 1.39\n",
+      "2026-02-10T18:13:15.901682+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:13:15.901882+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T18:13:15.903503+0900 | compress_modules | INFO - Quantizing model.layers.18.mlp.gate_proj using 256 samples\n",
+      "2026-02-10T18:13:16.281464+0900 | compress | METRIC - time 0.38s\n",
+      "2026-02-10T18:13:16.281805+0900 | compress | METRIC - error 79.53\n",
+      "2026-02-10T18:13:16.282323+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:13:16.282483+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T18:13:16.285863+0900 | compress_modules | INFO - Quantizing model.layers.18.mlp.up_proj using 256 samples\n",
+      "2026-02-10T18:13:16.667998+0900 | compress | METRIC - time 0.38s\n",
+      "2026-02-10T18:13:16.668355+0900 | compress | METRIC - error 74.86\n",
+      "2026-02-10T18:13:16.668924+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:13:16.669095+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T18:13:16.673689+0900 | compress_modules | INFO - Quantizing model.layers.18.mlp.down_proj using 256 samples\n",
+      "2026-02-10T18:13:17.617348+0900 | compress | METRIC - time 0.94s\n",
+      "2026-02-10T18:13:17.617748+0900 | compress | METRIC - error 1.52\n",
+      "2026-02-10T18:13:17.618319+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:13:17.618576+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "(19/31): Propagating: 100%|██████████| 256/256 [02:12<00:00,  1.93it/s]\n",
+      "(20/31): Calibrating: 100%|██████████| 256/256 [02:39<00:00,  1.61it/s]"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T18:18:09.306200+0900 | compress_modules | INFO - Quantizing model.layers.19.self_attn.q_proj using 256 samples\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T18:18:09.600962+0900 | compress | METRIC - time 0.29s\n",
+      "2026-02-10T18:18:09.601405+0900 | compress | METRIC - error 38.19\n",
+      "2026-02-10T18:18:09.602091+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:18:09.602264+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T18:18:09.604285+0900 | compress_modules | INFO - Quantizing model.layers.19.self_attn.k_proj using 256 samples\n",
+      "2026-02-10T18:18:09.780844+0900 | compress | METRIC - time 0.18s\n",
+      "2026-02-10T18:18:09.781207+0900 | compress | METRIC - error 15.49\n",
+      "2026-02-10T18:18:09.781746+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:18:09.781951+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T18:18:09.782616+0900 | compress_modules | INFO - Quantizing model.layers.19.self_attn.v_proj using 256 samples\n",
+      "2026-02-10T18:18:09.951043+0900 | compress | METRIC - time 0.17s\n",
+      "2026-02-10T18:18:09.951380+0900 | compress | METRIC - error 10.73\n",
+      "2026-02-10T18:18:09.951910+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:18:09.952092+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T18:18:09.952693+0900 | compress_modules | INFO - Quantizing model.layers.19.self_attn.o_proj using 256 samples\n",
+      "2026-02-10T18:18:10.229430+0900 | compress | METRIC - time 0.28s\n",
+      "2026-02-10T18:18:10.229774+0900 | compress | METRIC - error 2.11\n",
+      "2026-02-10T18:18:10.230286+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:18:10.230449+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T18:18:10.232069+0900 | compress_modules | INFO - Quantizing model.layers.19.mlp.gate_proj using 256 samples\n",
+      "2026-02-10T18:18:10.608650+0900 | compress | METRIC - time 0.38s\n",
+      "2026-02-10T18:18:10.609003+0900 | compress | METRIC - error 90.17\n",
+      "2026-02-10T18:18:10.609543+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:18:10.609744+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T18:18:10.612495+0900 | compress_modules | INFO - Quantizing model.layers.19.mlp.up_proj using 256 samples\n",
+      "2026-02-10T18:18:10.984343+0900 | compress | METRIC - time 0.37s\n",
+      "2026-02-10T18:18:10.984689+0900 | compress | METRIC - error 82.87\n",
+      "2026-02-10T18:18:10.985234+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:18:10.985444+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T18:18:10.988672+0900 | compress_modules | INFO - Quantizing model.layers.19.mlp.down_proj using 256 samples\n",
+      "2026-02-10T18:18:11.867279+0900 | compress | METRIC - time 0.88s\n",
+      "2026-02-10T18:18:11.867647+0900 | compress | METRIC - error 1.95\n",
+      "2026-02-10T18:18:11.868249+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:18:11.868467+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "(20/31): Propagating: 100%|██████████| 256/256 [02:12<00:00,  1.94it/s]\n",
+      "(21/31): Calibrating: 100%|██████████| 256/256 [02:41<00:00,  1.58it/s]"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T18:23:05.777653+0900 | compress_modules | INFO - Quantizing model.layers.20.self_attn.q_proj using 256 samples\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T18:23:06.080869+0900 | compress | METRIC - time 0.30s\n",
+      "2026-02-10T18:23:06.081273+0900 | compress | METRIC - error 49.27\n",
+      "2026-02-10T18:23:06.081881+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:23:06.082106+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T18:23:06.084313+0900 | compress_modules | INFO - Quantizing model.layers.20.self_attn.k_proj using 256 samples\n",
+      "2026-02-10T18:23:06.271580+0900 | compress | METRIC - time 0.19s\n",
+      "2026-02-10T18:23:06.271966+0900 | compress | METRIC - error 13.32\n",
+      "2026-02-10T18:23:06.272492+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:23:06.272697+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T18:23:06.273416+0900 | compress_modules | INFO - Quantizing model.layers.20.self_attn.v_proj using 256 samples\n",
+      "2026-02-10T18:23:06.448363+0900 | compress | METRIC - time 0.17s\n",
+      "2026-02-10T18:23:06.448690+0900 | compress | METRIC - error 11.12\n",
+      "2026-02-10T18:23:06.449204+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:23:06.449369+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T18:23:06.450038+0900 | compress_modules | INFO - Quantizing model.layers.20.self_attn.o_proj using 256 samples\n",
+      "2026-02-10T18:23:06.722032+0900 | compress | METRIC - time 0.27s\n",
+      "2026-02-10T18:23:06.722410+0900 | compress | METRIC - error 2.35\n",
+      "2026-02-10T18:23:06.723027+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:23:06.723205+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T18:23:06.725018+0900 | compress_modules | INFO - Quantizing model.layers.20.mlp.gate_proj using 256 samples\n",
+      "2026-02-10T18:23:07.102700+0900 | compress | METRIC - time 0.38s\n",
+      "2026-02-10T18:23:07.103054+0900 | compress | METRIC - error 104.11\n",
+      "2026-02-10T18:23:07.103584+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:23:07.103783+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T18:23:07.106800+0900 | compress_modules | INFO - Quantizing model.layers.20.mlp.up_proj using 256 samples\n",
+      "2026-02-10T18:23:07.478999+0900 | compress | METRIC - time 0.37s\n",
+      "2026-02-10T18:23:07.479351+0900 | compress | METRIC - error 95.58\n",
+      "2026-02-10T18:23:07.479868+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:23:07.480038+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T18:23:07.483108+0900 | compress_modules | INFO - Quantizing model.layers.20.mlp.down_proj using 256 samples\n",
+      "2026-02-10T18:23:08.360647+0900 | compress | METRIC - time 0.88s\n",
+      "2026-02-10T18:23:08.361003+0900 | compress | METRIC - error 2.48\n",
+      "2026-02-10T18:23:08.361583+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:23:08.361834+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "(21/31): Propagating: 100%|██████████| 256/256 [02:11<00:00,  1.95it/s]\n",
+      "(22/31): Calibrating: 100%|██████████| 256/256 [02:41<00:00,  1.59it/s]"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T18:28:00.669674+0900 | compress_modules | INFO - Quantizing model.layers.21.self_attn.q_proj using 256 samples\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T18:28:01.016715+0900 | compress | METRIC - time 0.35s\n",
+      "2026-02-10T18:28:01.017146+0900 | compress | METRIC - error 57.72\n",
+      "2026-02-10T18:28:01.018079+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:28:01.018288+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T18:28:01.020377+0900 | compress_modules | INFO - Quantizing model.layers.21.self_attn.k_proj using 256 samples\n",
+      "2026-02-10T18:28:01.201097+0900 | compress | METRIC - time 0.18s\n",
+      "2026-02-10T18:28:01.201479+0900 | compress | METRIC - error 16.37\n",
+      "2026-02-10T18:28:01.202047+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:28:01.202233+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T18:28:01.202981+0900 | compress_modules | INFO - Quantizing model.layers.21.self_attn.v_proj using 256 samples\n",
+      "2026-02-10T18:28:01.375133+0900 | compress | METRIC - time 0.17s\n",
+      "2026-02-10T18:28:01.375454+0900 | compress | METRIC - error 13.00\n",
+      "2026-02-10T18:28:01.375976+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:28:01.376181+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T18:28:01.376884+0900 | compress_modules | INFO - Quantizing model.layers.21.self_attn.o_proj using 256 samples\n",
+      "2026-02-10T18:28:01.650134+0900 | compress | METRIC - time 0.27s\n",
+      "2026-02-10T18:28:01.650482+0900 | compress | METRIC - error 2.02\n",
+      "2026-02-10T18:28:01.651016+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:28:01.651188+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T18:28:01.652843+0900 | compress_modules | INFO - Quantizing model.layers.21.mlp.gate_proj using 256 samples\n",
+      "2026-02-10T18:28:02.028454+0900 | compress | METRIC - time 0.38s\n",
+      "2026-02-10T18:28:02.028818+0900 | compress | METRIC - error 118.58\n",
+      "2026-02-10T18:28:02.029358+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:28:02.029598+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T18:28:02.032933+0900 | compress_modules | INFO - Quantizing model.layers.21.mlp.up_proj using 256 samples\n",
+      "2026-02-10T18:28:02.407217+0900 | compress | METRIC - time 0.37s\n",
+      "2026-02-10T18:28:02.407561+0900 | compress | METRIC - error 120.17\n",
+      "2026-02-10T18:28:02.408085+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:28:02.408254+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T18:28:02.412276+0900 | compress_modules | INFO - Quantizing model.layers.21.mlp.down_proj using 256 samples\n",
+      "2026-02-10T18:28:03.277900+0900 | compress | METRIC - time 0.87s\n",
+      "2026-02-10T18:28:03.278278+0900 | compress | METRIC - error 3.33\n",
+      "2026-02-10T18:28:03.278812+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:28:03.278998+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "(22/31): Propagating: 100%|██████████| 256/256 [02:05<00:00,  2.04it/s]\n",
+      "(23/31): Calibrating: 100%|██████████| 256/256 [02:37<00:00,  1.63it/s]"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T18:32:46.444187+0900 | compress_modules | INFO - Quantizing model.layers.22.self_attn.q_proj using 256 samples\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T18:32:46.751047+0900 | compress | METRIC - time 0.31s\n",
+      "2026-02-10T18:32:46.751449+0900 | compress | METRIC - error 62.35\n",
+      "2026-02-10T18:32:46.752094+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:32:46.752307+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T18:32:46.754185+0900 | compress_modules | INFO - Quantizing model.layers.22.self_attn.k_proj using 256 samples\n",
+      "2026-02-10T18:32:46.938657+0900 | compress | METRIC - time 0.18s\n",
+      "2026-02-10T18:32:46.939006+0900 | compress | METRIC - error 19.66\n",
+      "2026-02-10T18:32:46.939531+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:32:46.939732+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T18:32:46.940429+0900 | compress_modules | INFO - Quantizing model.layers.22.self_attn.v_proj using 256 samples\n",
+      "2026-02-10T18:32:47.111299+0900 | compress | METRIC - time 0.17s\n",
+      "2026-02-10T18:32:47.111646+0900 | compress | METRIC - error 16.20\n",
+      "2026-02-10T18:32:47.112180+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:32:47.112402+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T18:32:47.113012+0900 | compress_modules | INFO - Quantizing model.layers.22.self_attn.o_proj using 256 samples\n",
+      "2026-02-10T18:32:47.384160+0900 | compress | METRIC - time 0.27s\n",
+      "2026-02-10T18:32:47.384489+0900 | compress | METRIC - error 3.10\n",
+      "2026-02-10T18:32:47.385019+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:32:47.385222+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T18:32:47.386878+0900 | compress_modules | INFO - Quantizing model.layers.22.mlp.gate_proj using 256 samples\n",
+      "2026-02-10T18:32:47.768121+0900 | compress | METRIC - time 0.38s\n",
+      "2026-02-10T18:32:47.768462+0900 | compress | METRIC - error 159.63\n",
+      "2026-02-10T18:32:47.768987+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:32:47.769185+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T18:32:47.772429+0900 | compress_modules | INFO - Quantizing model.layers.22.mlp.up_proj using 256 samples\n",
+      "2026-02-10T18:32:48.144310+0900 | compress | METRIC - time 0.37s\n",
+      "2026-02-10T18:32:48.144651+0900 | compress | METRIC - error 139.77\n",
+      "2026-02-10T18:32:48.145184+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:32:48.145390+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T18:32:48.148847+0900 | compress_modules | INFO - Quantizing model.layers.22.mlp.down_proj using 256 samples\n",
+      "2026-02-10T18:32:49.023429+0900 | compress | METRIC - time 0.87s\n",
+      "2026-02-10T18:32:49.023797+0900 | compress | METRIC - error 4.64\n",
+      "2026-02-10T18:32:49.024306+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:32:49.024474+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "(23/31): Propagating: 100%|██████████| 256/256 [02:06<00:00,  2.03it/s]\n",
+      "(24/31): Calibrating: 100%|██████████| 256/256 [02:37<00:00,  1.62it/s]"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T18:37:32.785380+0900 | compress_modules | INFO - Quantizing model.layers.23.self_attn.q_proj using 256 samples\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T18:37:33.085708+0900 | compress | METRIC - time 0.30s\n",
+      "2026-02-10T18:37:33.086140+0900 | compress | METRIC - error 63.57\n",
+      "2026-02-10T18:37:33.086757+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:37:33.086935+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T18:37:33.089272+0900 | compress_modules | INFO - Quantizing model.layers.23.self_attn.k_proj using 256 samples\n",
+      "2026-02-10T18:37:33.271383+0900 | compress | METRIC - time 0.18s\n",
+      "2026-02-10T18:37:33.271743+0900 | compress | METRIC - error 27.93\n",
+      "2026-02-10T18:37:33.272280+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:37:33.272491+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T18:37:33.273126+0900 | compress_modules | INFO - Quantizing model.layers.23.self_attn.v_proj using 256 samples\n",
+      "2026-02-10T18:37:33.471083+0900 | compress | METRIC - time 0.20s\n",
+      "2026-02-10T18:37:33.471408+0900 | compress | METRIC - error 22.70\n",
+      "2026-02-10T18:37:33.471921+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:37:33.472089+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T18:37:33.472654+0900 | compress_modules | INFO - Quantizing model.layers.23.self_attn.o_proj using 256 samples\n",
+      "2026-02-10T18:37:33.741847+0900 | compress | METRIC - time 0.27s\n",
+      "2026-02-10T18:37:33.742220+0900 | compress | METRIC - error 5.69\n",
+      "2026-02-10T18:37:33.742808+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:37:33.743032+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T18:37:33.744609+0900 | compress_modules | INFO - Quantizing model.layers.23.mlp.gate_proj using 256 samples\n",
+      "2026-02-10T18:37:34.121171+0900 | compress | METRIC - time 0.38s\n",
+      "2026-02-10T18:37:34.121512+0900 | compress | METRIC - error 181.22\n",
+      "2026-02-10T18:37:34.122036+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:37:34.122217+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T18:37:34.125148+0900 | compress_modules | INFO - Quantizing model.layers.23.mlp.up_proj using 256 samples\n",
+      "2026-02-10T18:37:34.492636+0900 | compress | METRIC - time 0.37s\n",
+      "2026-02-10T18:37:34.492986+0900 | compress | METRIC - error 167.73\n",
+      "2026-02-10T18:37:34.493530+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:37:34.493702+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T18:37:34.496979+0900 | compress_modules | INFO - Quantizing model.layers.23.mlp.down_proj using 256 samples\n",
+      "2026-02-10T18:37:35.371651+0900 | compress | METRIC - time 0.87s\n",
+      "2026-02-10T18:37:35.372002+0900 | compress | METRIC - error 7.87\n",
+      "2026-02-10T18:37:35.372540+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:37:35.372736+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "(24/31): Propagating: 100%|██████████| 256/256 [02:06<00:00,  2.03it/s]\n",
+      "(25/31): Calibrating: 100%|██████████| 256/256 [02:37<00:00,  1.63it/s]"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T18:42:19.154592+0900 | compress_modules | INFO - Quantizing model.layers.24.self_attn.q_proj using 256 samples\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T18:42:19.454263+0900 | compress | METRIC - time 0.30s\n",
+      "2026-02-10T18:42:19.454652+0900 | compress | METRIC - error 100.94\n",
+      "2026-02-10T18:42:19.455258+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:42:19.455464+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T18:42:19.457805+0900 | compress_modules | INFO - Quantizing model.layers.24.self_attn.k_proj using 256 samples\n",
+      "2026-02-10T18:42:19.636909+0900 | compress | METRIC - time 0.18s\n",
+      "2026-02-10T18:42:19.637276+0900 | compress | METRIC - error 30.49\n",
+      "2026-02-10T18:42:19.637835+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:42:19.638036+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T18:42:19.638637+0900 | compress_modules | INFO - Quantizing model.layers.24.self_attn.v_proj using 256 samples\n",
+      "2026-02-10T18:42:19.810147+0900 | compress | METRIC - time 0.17s\n",
+      "2026-02-10T18:42:19.810490+0900 | compress | METRIC - error 24.04\n",
+      "2026-02-10T18:42:19.811008+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:42:19.811285+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T18:42:19.811874+0900 | compress_modules | INFO - Quantizing model.layers.24.self_attn.o_proj using 256 samples\n",
+      "2026-02-10T18:42:20.082987+0900 | compress | METRIC - time 0.27s\n",
+      "2026-02-10T18:42:20.083341+0900 | compress | METRIC - error 2.71\n",
+      "2026-02-10T18:42:20.083887+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:42:20.084072+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T18:42:20.085726+0900 | compress_modules | INFO - Quantizing model.layers.24.mlp.gate_proj using 256 samples\n",
+      "2026-02-10T18:42:20.465559+0900 | compress | METRIC - time 0.38s\n",
+      "2026-02-10T18:42:20.465911+0900 | compress | METRIC - error 188.06\n",
+      "2026-02-10T18:42:20.466428+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:42:20.466598+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T18:42:20.472007+0900 | compress_modules | INFO - Quantizing model.layers.24.mlp.up_proj using 256 samples\n",
+      "2026-02-10T18:42:20.847715+0900 | compress | METRIC - time 0.38s\n",
+      "2026-02-10T18:42:20.848067+0900 | compress | METRIC - error 208.95\n",
+      "2026-02-10T18:42:20.848595+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:42:20.848778+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T18:42:20.852491+0900 | compress_modules | INFO - Quantizing model.layers.24.mlp.down_proj using 256 samples\n",
+      "2026-02-10T18:42:21.733083+0900 | compress | METRIC - time 0.88s\n",
+      "2026-02-10T18:42:21.733713+0900 | compress | METRIC - error 10.55\n",
+      "2026-02-10T18:42:21.734278+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:42:21.734472+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "(25/31): Propagating: 100%|██████████| 256/256 [02:06<00:00,  2.02it/s]\n",
+      "(26/31): Calibrating: 100%|██████████| 256/256 [02:37<00:00,  1.62it/s]"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T18:47:05.805868+0900 | compress_modules | INFO - Quantizing model.layers.25.self_attn.q_proj using 256 samples\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T18:47:06.105342+0900 | compress | METRIC - time 0.30s\n",
+      "2026-02-10T18:47:06.105783+0900 | compress | METRIC - error 110.84\n",
+      "2026-02-10T18:47:06.106601+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:47:06.106823+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T18:47:06.109075+0900 | compress_modules | INFO - Quantizing model.layers.25.self_attn.k_proj using 256 samples\n",
+      "2026-02-10T18:47:06.307464+0900 | compress | METRIC - time 0.20s\n",
+      "2026-02-10T18:47:06.307874+0900 | compress | METRIC - error 32.86\n",
+      "2026-02-10T18:47:06.308411+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:47:06.308691+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T18:47:06.309349+0900 | compress_modules | INFO - Quantizing model.layers.25.self_attn.v_proj using 256 samples\n",
+      "2026-02-10T18:47:06.484725+0900 | compress | METRIC - time 0.18s\n",
+      "2026-02-10T18:47:06.485052+0900 | compress | METRIC - error 30.13\n",
+      "2026-02-10T18:47:06.485553+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:47:06.485716+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T18:47:06.486312+0900 | compress_modules | INFO - Quantizing model.layers.25.self_attn.o_proj using 256 samples\n",
+      "2026-02-10T18:47:06.757514+0900 | compress | METRIC - time 0.27s\n",
+      "2026-02-10T18:47:06.757885+0900 | compress | METRIC - error 2.48\n",
+      "2026-02-10T18:47:06.758435+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:47:06.758611+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T18:47:06.760312+0900 | compress_modules | INFO - Quantizing model.layers.25.mlp.gate_proj using 256 samples\n",
+      "2026-02-10T18:47:07.131235+0900 | compress | METRIC - time 0.37s\n",
+      "2026-02-10T18:47:07.131604+0900 | compress | METRIC - error 220.51\n",
+      "2026-02-10T18:47:07.132115+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:47:07.132277+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T18:47:07.135392+0900 | compress_modules | INFO - Quantizing model.layers.25.mlp.up_proj using 256 samples\n",
+      "2026-02-10T18:47:07.505490+0900 | compress | METRIC - time 0.37s\n",
+      "2026-02-10T18:47:07.505829+0900 | compress | METRIC - error 252.24\n",
+      "2026-02-10T18:47:07.506395+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:47:07.506573+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T18:47:07.509386+0900 | compress_modules | INFO - Quantizing model.layers.25.mlp.down_proj using 256 samples\n",
+      "2026-02-10T18:47:08.383226+0900 | compress | METRIC - time 0.87s\n",
+      "2026-02-10T18:47:08.383578+0900 | compress | METRIC - error 14.78\n",
+      "2026-02-10T18:47:08.384100+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:47:08.384266+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "(26/31): Propagating: 100%|██████████| 256/256 [02:06<00:00,  2.03it/s]\n",
+      "(27/31): Calibrating: 100%|██████████| 256/256 [02:40<00:00,  1.60it/s]"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T18:51:54.968741+0900 | compress_modules | INFO - Quantizing model.layers.26.self_attn.q_proj using 256 samples\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T18:51:55.265554+0900 | compress | METRIC - time 0.30s\n",
+      "2026-02-10T18:51:55.265973+0900 | compress | METRIC - error 131.65\n",
+      "2026-02-10T18:51:55.266652+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:51:55.266886+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T18:51:55.269093+0900 | compress_modules | INFO - Quantizing model.layers.26.self_attn.k_proj using 256 samples\n",
+      "2026-02-10T18:51:55.459194+0900 | compress | METRIC - time 0.19s\n",
+      "2026-02-10T18:51:55.459560+0900 | compress | METRIC - error 31.68\n",
+      "2026-02-10T18:51:55.460117+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:51:55.460286+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T18:51:55.461013+0900 | compress_modules | INFO - Quantizing model.layers.26.self_attn.v_proj using 256 samples\n",
+      "2026-02-10T18:51:55.634858+0900 | compress | METRIC - time 0.17s\n",
+      "2026-02-10T18:51:55.635190+0900 | compress | METRIC - error 32.25\n",
+      "2026-02-10T18:51:55.635706+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:51:55.635879+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T18:51:55.636514+0900 | compress_modules | INFO - Quantizing model.layers.26.self_attn.o_proj using 256 samples\n",
+      "2026-02-10T18:51:55.974081+0900 | compress | METRIC - time 0.34s\n",
+      "2026-02-10T18:51:55.974489+0900 | compress | METRIC - error 1.89\n",
+      "2026-02-10T18:51:55.975031+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:51:55.975193+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T18:51:55.977017+0900 | compress_modules | INFO - Quantizing model.layers.26.mlp.gate_proj using 256 samples\n",
+      "2026-02-10T18:51:56.356554+0900 | compress | METRIC - time 0.38s\n",
+      "2026-02-10T18:51:56.356901+0900 | compress | METRIC - error 265.73\n",
+      "2026-02-10T18:51:56.357427+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:51:56.357593+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T18:51:56.363257+0900 | compress_modules | INFO - Quantizing model.layers.26.mlp.up_proj using 256 samples\n",
+      "2026-02-10T18:51:56.738630+0900 | compress | METRIC - time 0.38s\n",
+      "2026-02-10T18:51:56.738994+0900 | compress | METRIC - error 306.94\n",
+      "2026-02-10T18:51:56.739604+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:51:56.739804+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T18:51:56.742812+0900 | compress_modules | INFO - Quantizing model.layers.26.mlp.down_proj using 256 samples\n",
+      "2026-02-10T18:51:57.642543+0900 | compress | METRIC - time 0.90s\n",
+      "2026-02-10T18:51:57.642895+0900 | compress | METRIC - error 23.93\n",
+      "2026-02-10T18:51:57.643407+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:51:57.643674+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "(27/31): Propagating: 100%|██████████| 256/256 [02:09<00:00,  1.97it/s]\n",
+      "(28/31): Calibrating: 100%|██████████| 256/256 [02:45<00:00,  1.54it/s]"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T18:56:53.363753+0900 | compress_modules | INFO - Quantizing model.layers.27.self_attn.q_proj using 256 samples\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T18:56:53.719104+0900 | compress | METRIC - time 0.36s\n",
+      "2026-02-10T18:56:53.719536+0900 | compress | METRIC - error 183.82\n",
+      "2026-02-10T18:56:53.720130+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:56:53.720331+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T18:56:53.722517+0900 | compress_modules | INFO - Quantizing model.layers.27.self_attn.k_proj using 256 samples\n",
+      "2026-02-10T18:56:53.912762+0900 | compress | METRIC - time 0.19s\n",
+      "2026-02-10T18:56:53.913139+0900 | compress | METRIC - error 51.13\n",
+      "2026-02-10T18:56:53.913706+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:56:53.913941+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T18:56:53.914756+0900 | compress_modules | INFO - Quantizing model.layers.27.self_attn.v_proj using 256 samples\n",
+      "2026-02-10T18:56:54.094917+0900 | compress | METRIC - time 0.18s\n",
+      "2026-02-10T18:56:54.095267+0900 | compress | METRIC - error 50.90\n",
+      "2026-02-10T18:56:54.095763+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:56:54.095932+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T18:56:54.096544+0900 | compress_modules | INFO - Quantizing model.layers.27.self_attn.o_proj using 256 samples\n",
+      "2026-02-10T18:56:54.365466+0900 | compress | METRIC - time 0.27s\n",
+      "2026-02-10T18:56:54.365807+0900 | compress | METRIC - error 2.43\n",
+      "2026-02-10T18:56:54.366362+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:56:54.366602+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T18:56:54.368326+0900 | compress_modules | INFO - Quantizing model.layers.27.mlp.gate_proj using 256 samples\n",
+      "2026-02-10T18:56:54.757665+0900 | compress | METRIC - time 0.39s\n",
+      "2026-02-10T18:56:54.758032+0900 | compress | METRIC - error 330.19\n",
+      "2026-02-10T18:56:54.758571+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:56:54.758769+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T18:56:54.761661+0900 | compress_modules | INFO - Quantizing model.layers.27.mlp.up_proj using 256 samples\n",
+      "2026-02-10T18:56:55.151309+0900 | compress | METRIC - time 0.39s\n",
+      "2026-02-10T18:56:55.151652+0900 | compress | METRIC - error 404.87\n",
+      "2026-02-10T18:56:55.152213+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:56:55.152408+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T18:56:55.155589+0900 | compress_modules | INFO - Quantizing model.layers.27.mlp.down_proj using 256 samples\n",
+      "2026-02-10T18:56:56.107551+0900 | compress | METRIC - time 0.95s\n",
+      "2026-02-10T18:56:56.107939+0900 | compress | METRIC - error 43.86\n",
+      "2026-02-10T18:56:56.108498+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T18:56:56.108744+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "(28/31): Propagating: 100%|██████████| 256/256 [02:15<00:00,  1.88it/s]\n",
+      "(29/31): Calibrating: 100%|██████████| 256/256 [02:44<00:00,  1.56it/s]"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T19:01:56.127196+0900 | compress_modules | INFO - Quantizing model.layers.28.self_attn.q_proj using 256 samples\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T19:01:56.437826+0900 | compress | METRIC - time 0.31s\n",
+      "2026-02-10T19:01:56.438232+0900 | compress | METRIC - error 191.67\n",
+      "2026-02-10T19:01:56.438844+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T19:01:56.439026+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T19:01:56.441180+0900 | compress_modules | INFO - Quantizing model.layers.28.self_attn.k_proj using 256 samples\n",
+      "2026-02-10T19:01:56.624621+0900 | compress | METRIC - time 0.18s\n",
+      "2026-02-10T19:01:56.625022+0900 | compress | METRIC - error 64.30\n",
+      "2026-02-10T19:01:56.625618+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T19:01:56.625835+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T19:01:56.626581+0900 | compress_modules | INFO - Quantizing model.layers.28.self_attn.v_proj using 256 samples\n",
+      "2026-02-10T19:01:56.808507+0900 | compress | METRIC - time 0.18s\n",
+      "2026-02-10T19:01:56.808845+0900 | compress | METRIC - error 52.82\n",
+      "2026-02-10T19:01:56.809376+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T19:01:56.809577+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T19:01:56.810199+0900 | compress_modules | INFO - Quantizing model.layers.28.self_attn.o_proj using 256 samples\n",
+      "2026-02-10T19:01:57.080246+0900 | compress | METRIC - time 0.27s\n",
+      "2026-02-10T19:01:57.080597+0900 | compress | METRIC - error 4.16\n",
+      "2026-02-10T19:01:57.081112+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T19:01:57.081305+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T19:01:57.083116+0900 | compress_modules | INFO - Quantizing model.layers.28.mlp.gate_proj using 256 samples\n",
+      "2026-02-10T19:01:57.459778+0900 | compress | METRIC - time 0.38s\n",
+      "2026-02-10T19:01:57.460113+0900 | compress | METRIC - error 482.94\n",
+      "2026-02-10T19:01:57.460674+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T19:01:57.460884+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T19:01:57.465862+0900 | compress_modules | INFO - Quantizing model.layers.28.mlp.up_proj using 256 samples\n",
+      "2026-02-10T19:01:57.842825+0900 | compress | METRIC - time 0.38s\n",
+      "2026-02-10T19:01:57.843177+0900 | compress | METRIC - error 637.66\n",
+      "2026-02-10T19:01:57.843708+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T19:01:57.843924+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T19:01:57.847261+0900 | compress_modules | INFO - Quantizing model.layers.28.mlp.down_proj using 256 samples\n",
+      "2026-02-10T19:01:58.743875+0900 | compress | METRIC - time 0.90s\n",
+      "2026-02-10T19:01:58.744236+0900 | compress | METRIC - error 106.08\n",
+      "2026-02-10T19:01:58.744770+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T19:01:58.745037+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "(29/31): Propagating: 100%|██████████| 256/256 [02:10<00:00,  1.96it/s]\n",
+      "(30/31): Calibrating: 100%|██████████| 256/256 [02:39<00:00,  1.60it/s]"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T19:06:49.457871+0900 | compress_modules | INFO - Quantizing model.layers.29.self_attn.q_proj using 256 samples\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T19:06:49.763844+0900 | compress | METRIC - time 0.31s\n",
+      "2026-02-10T19:06:49.764265+0900 | compress | METRIC - error 192.67\n",
+      "2026-02-10T19:06:49.764903+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T19:06:49.765084+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T19:06:49.767337+0900 | compress_modules | INFO - Quantizing model.layers.29.self_attn.k_proj using 256 samples\n",
+      "2026-02-10T19:06:49.956515+0900 | compress | METRIC - time 0.19s\n",
+      "2026-02-10T19:06:49.956906+0900 | compress | METRIC - error 50.93\n",
+      "2026-02-10T19:06:49.957456+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T19:06:49.957634+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T19:06:49.958313+0900 | compress_modules | INFO - Quantizing model.layers.29.self_attn.v_proj using 256 samples\n",
+      "2026-02-10T19:06:50.142394+0900 | compress | METRIC - time 0.18s\n",
+      "2026-02-10T19:06:50.142743+0900 | compress | METRIC - error 45.61\n",
+      "2026-02-10T19:06:50.143265+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T19:06:50.143458+0900 | compress | METRIC - Compressed module size: 2.097158 MB\n",
+      "2026-02-10T19:06:50.144142+0900 | compress_modules | INFO - Quantizing model.layers.29.self_attn.o_proj using 256 samples\n",
+      "2026-02-10T19:06:50.419603+0900 | compress | METRIC - time 0.28s\n",
+      "2026-02-10T19:06:50.419989+0900 | compress | METRIC - error 2.41\n",
+      "2026-02-10T19:06:50.420578+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T19:06:50.420799+0900 | compress | METRIC - Compressed module size: 8.388614 MB\n",
+      "2026-02-10T19:06:50.422478+0900 | compress_modules | INFO - Quantizing model.layers.29.mlp.gate_proj using 256 samples\n",
+      "2026-02-10T19:06:50.802362+0900 | compress | METRIC - time 0.38s\n",
+      "2026-02-10T19:06:50.802722+0900 | compress | METRIC - error 416.92\n",
+      "2026-02-10T19:06:50.803249+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T19:06:50.803416+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T19:06:50.806467+0900 | compress_modules | INFO - Quantizing model.layers.29.mlp.up_proj using 256 samples\n",
+      "2026-02-10T19:06:51.188137+0900 | compress | METRIC - time 0.38s\n",
+      "2026-02-10T19:06:51.188487+0900 | compress | METRIC - error 362.79\n",
+      "2026-02-10T19:06:51.188975+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T19:06:51.189132+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n",
+      "2026-02-10T19:06:51.192079+0900 | compress_modules | INFO - Quantizing model.layers.29.mlp.down_proj using 256 samples\n",
+      "2026-02-10T19:06:52.130320+0900 | compress | METRIC - time 0.94s\n",
+      "2026-02-10T19:06:52.130680+0900 | compress | METRIC - error 34.64\n",
+      "2026-02-10T19:06:52.131212+0900 | get_GPU_usage_nv | WARNING - Pynml library error:\n",
+      " NVML Shared Library Not Found\n",
+      "2026-02-10T19:06:52.131498+0900 | compress | METRIC - Compressed module size: 16.777222 MB\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "(30/31): Propagating: 100%|██████████| 256/256 [02:08<00:00,  1.99it/s]\n",
+      "(31/31): Calibrating: 100%|██████████| 256/256 [00:00<00:00, 2225.80it/s]\n",
+      "(31/31): Propagating: 100%|██████████| 256/256 [00:00<00:00, 2400.24it/s]"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T19:09:00.944265+0900 | finalize | INFO - Compression lifecycle finalized for 1 modifiers\n",
+      "2026-02-10T19:09:00.950267+0900 | post_process | WARNING - Optimized model is not saved. To save, please provide`output_dir` as input arg.Ex. `oneshot(..., output_dir=...)`\n",
+      "[INFO] GPTQ 완료\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "\n"
+     ]
+    }
+   ],
+   "source": [
+    "print(f\"[INFO] GPTQ 시작 (scheme={SCHEME}, samples={NUM_CALIBRATION_SAMPLES}, max_len={MAX_SEQUENCE_LENGTH})...\")\n",
+    "\n",
+    "recipe = [\n",
+    "    GPTQModifier(\n",
+    "        scheme=SCHEME,\n",
+    "        targets=TARGETS,\n",
+    "        ignore=IGNORE,\n",
+    "    )\n",
+    "]\n",
+    "\n",
+    "\n",
+    "oneshot(\n",
+    "    model=model,\n",
+    "    dataset=ds,\n",
+    "    recipe=recipe,\n",
+    "    max_seq_length=MAX_SEQUENCE_LENGTH,\n",
+    "    num_calibration_samples=NUM_CALIBRATION_SAMPLES,\n",
+    ")\n",
+    "\n",
+    "print(\"[INFO] GPTQ 완료\")"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "028939d7",
+   "metadata": {},
+   "source": [
+    "# Model Save"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": 6,
+   "id": "2ac17d2d",
+   "metadata": {},
+   "outputs": [
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2026-02-10T19:09:00.973418+0900 | get_model_compressor | INFO - skip_sparsity_compression_stats set to True. Skipping sparsity compression statistic calculations. No sparsity compressor will be applied.\n"
+     ]
+    },
+    {
+     "name": "stderr",
+     "output_type": "stream",
+     "text": [
+      "Compressing model: 210it [00:01, 126.15it/s]\n"
+     ]
+    },
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "[INFO] 모델 저장 완료: ./model\n"
+     ]
+    }
+   ],
+   "source": [
+    "os.makedirs(OUT_DIR, exist_ok=True)\n",
+    "\n",
+    "model.save_pretrained(OUT_DIR, save_compressed=True)\n",
+    "tokenizer.save_pretrained(OUT_DIR)\n",
+    "\n",
+    "print(f\"[INFO] 모델 저장 완료: {OUT_DIR}\")"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "ddc498b8",
+   "metadata": {},
+   "source": [
+    "# Submission"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": 8,
+   "id": "ff881e99",
+   "metadata": {},
+   "outputs": [
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "[INFO] submit.zip 생성 중...\n",
+      "[INFO] 생성 완료: submit.zip\n"
+     ]
+    }
+   ],
+   "source": [
+    "zip_name = \"submit\"\n",
+    "print(f\"[INFO] {zip_name}.zip 생성 중...\")\n",
+    "\n",
+    "shutil.make_archive(\n",
+    "    base_name=zip_name,\n",
+    "    format=\"zip\",\n",
+    "    root_dir=\".\",\n",
+    "    base_dir=OUT_DIR,\n",
+    ")\n",
+    "\n",
+    "print(f\"[INFO] 생성 완료: {zip_name}.zip\")"
+   ]
+  }
+ ],
+ "metadata": {
+  "kernelspec": {
+   "display_name": ".venv",
+   "language": "python",
+   "name": "python3"
+  },
+  "language_info": {
+   "codemirror_mode": {
+    "name": "ipython",
+    "version": 3
+   },
+   "file_extension": ".py",
+   "mimetype": "text/x-python",
+   "name": "python",
+   "nbconvert_exporter": "python",
+   "pygments_lexer": "ipython3",
+   "version": "3.11.14"
+  }
+ },
+ "nbformat": 4,
+ "nbformat_minor": 5
+}
